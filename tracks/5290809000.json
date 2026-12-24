@@ -1,0 +1,1 @@
+{"schema":1,"id":"5290809000","number":"북구9","type":"마을","binM":100,"updatedAt":"2026-12-24 22:20:40 KST","points":1,"vehicles":["70아1276"],"directions":[{"id":"5290809000-up","kind":"정방향(상행)","length":1979,"cells":[[35.2053,129.03418,714,1]]},{"id":"5290809000-down","kind":"반대방향(하행)","length":1814,"cells":[]}]}

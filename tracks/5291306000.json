@@ -1,0 +1,1 @@
+{"schema":1,"id":"5291306000","number":"연제구6","type":"마을","binM":100,"updatedAt":"2026-12-24 22:20:40 KST","points":1,"vehicles":["70아1342"],"directions":[{"id":"5291306000-up","kind":"정방향(상행)","length":4509,"cells":[]},{"id":"5291306000-down","kind":"반대방향(하행)","length":4141,"cells":[[35.18081,129.0832,479,1]]}]}

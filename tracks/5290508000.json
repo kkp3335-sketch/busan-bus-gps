@@ -1,0 +1,1 @@
+{"schema":1,"id":"5290508000","number":"부산진구8","type":"마을","binM":100,"updatedAt":"2026-12-24 22:20:40 KST","points":1,"vehicles":["70아1120"],"directions":[{"id":"5290508000-up","kind":"정방향(상행)","length":720,"cells":[[35.17113,129.07501,243,1]]},{"id":"5290508000-down","kind":"반대방향(하행)","length":597,"cells":[]}]}
