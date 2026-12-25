@@ -1,1 +1,1 @@
-{"schema":1,"updatedAt":"2026-12-24 22:20:40 KST","ingested":["2026-12-24/2210"],"stats":{"pointsTotal":1936,"pointsValid":1895,"offRoute":41,"unknownRoute":0,"shardsProcessed":1}}
+{"schema":1,"updatedAt":"2026-12-25 15:46:56 KST","ingested":["2026-12-24/2210","2026-12-25/0625","2026-12-25/0701","2026-12-25/0804","2026-12-25/0856","2026-12-25/0937","2026-12-25/1051","2026-12-25/1139","2026-12-25/1239","2026-12-25/1540"],"stats":{"pointsTotal":17287,"pointsValid":16848,"offRoute":439,"unknownRoute":0,"shardsProcessed":10}}
