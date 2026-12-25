@@ -55,6 +55,12 @@ LAT_MIN, LAT_MAX = 34.9, 35.5
 LON_MIN, LON_MAX = 128.7, 129.4
 
 DEFAULT_CAP = 9500  # 공공데이터포털 개발계정 무료 10,000건/일 안전 상한
+DEFAULT_MAX_ELAPSED_S = 1140  # 소프트 마감 19분 — 잡 타임아웃(25분) 전에 멈춰 수집분을 커밋하기 위함
+
+# 노선 1개 호출 기본값: 느린/죽은 노선이 전체를 붙잡지 않도록 짧게
+FETCH_TIMEOUT_S = 12
+FETCH_RETRIES = 1
+FETCH_BACKOFF_S = 1.0
 
 
 # --------------------------------------------------------------------------- 보안(마스킹)
@@ -145,8 +151,9 @@ class Quota:
 
 
 # --------------------------------------------------------------------------- API 호출·파싱
-def fetch_route_xml(key, lineid, reserve, timeout=30, retries=2, backoff=1.5,
-                    sleep_fn=time.sleep, urlopen_fn=None, secret_for_log=None):
+def fetch_route_xml(key, lineid, reserve, timeout=FETCH_TIMEOUT_S, retries=FETCH_RETRIES,
+                    backoff=FETCH_BACKOFF_S, sleep_fn=time.sleep, urlopen_fn=None,
+                    secret_for_log=None):
     """노선 1개 호출 → XML root. 호출 시도 1회마다 reserve()로 한도 1건 예약."""
     if urlopen_fn is None:
         urlopen_fn = urllib.request.urlopen
@@ -295,32 +302,53 @@ def select_routes(routes, spec):
 
 
 def collect_routes(routes, key, quota, out_dir, now_kst, sleep_s=0.1,
-                   fetch_fn=None, log_fn=None, workers=1):
+                   fetch_fn=None, log_fn=None, workers=1,
+                   max_elapsed_s=DEFAULT_MAX_ELAPSED_S, clock_fn=None):
     """routes 목록을 호출해 GPS 점을 모으고 샤드에 저장. 요약 dict 반환.
 
     workers>1 이면 스레드로 병렬 호출(한도 예약은 Quota 가 스레드 안전하게 처리).
+    max_elapsed_s(기본 1140초=19분) 소프트 마감에 닿으면 아직 시작하지 않은 노선은
+    건너뛰고, 이미 모은 점만 샤드에 저장한 뒤 stoppedDeadline=True 로 정상 반환한다.
     """
     if fetch_fn is None:
         fetch_fn = fetch_route_xml
     if log_fn is None:
         log_fn = lambda m: log(m, key)
-    started = time.time()
+    if clock_fn is None:
+        clock_fn = time.time
+    started = clock_fn()
+    deadline = (started + max_elapsed_s) if max_elapsed_s is not None else None
+    stop_event = threading.Event()
+
+    def past_deadline():
+        return deadline is not None and clock_fn() >= deadline
+
     captured = int(now_kst.timestamp())
     all_points = []
     stats_sum = {"items": 0, "withPos": 0, "invalidCoord": 0, "missingCarno": 0, "duplicates": 0}
     failed_by_idx = {}
     ok = 0
-    stopped = {"quota": False}
+    stopped = {"quota": False, "deadline": False}
 
     def handle(idx, route):
+        if stop_event.is_set():
+            return None
         rid = route["id"]
         if not quota.can_call():
             stopped["quota"] = True
             return None
+
+        def reserve():
+            # 마감 플래그가 서면 재시도 예약을 거부해 스레드가 빨리 빠져나오게 한다
+            if stop_event.is_set():
+                return False
+            return quota.reserve()
+
         try:
-            root = fetch_fn(key, rid, quota.reserve)
+            root = fetch_fn(key, rid, reserve)
         except QuotaExceeded:
-            stopped["quota"] = True
+            if not stop_event.is_set():
+                stopped["quota"] = True
             return None
         except Exception as e:  # noqa: BLE001 - 노선 하나 실패는 나머지 계속
             return (idx, route, None, None, mask_text(e, key)[:200])
@@ -328,20 +356,61 @@ def collect_routes(routes, key, quota, out_dir, now_kst, sleep_s=0.1,
             pts, st = parse_bus_points(root, rid, captured)
         except Exception as e:  # noqa: BLE001 - 응답 형식 이상은 그 노선만 실패 처리
             return (idx, route, None, None, mask_text(e, key)[:200])
-        if sleep_s:
+        if sleep_s and not stop_event.is_set():
             time.sleep(sleep_s)
         return (idx, route, pts, st, None)
 
     results = []
     if workers and workers > 1:
-        with futures.ThreadPoolExecutor(max_workers=int(workers)) as ex:
-            futs = [ex.submit(handle, i, r) for i, r in enumerate(routes)]
-            for f in futures.as_completed(futs):
-                res = f.result()
-                if res is not None:
-                    results.append(res)
+        ex = futures.ThreadPoolExecutor(max_workers=int(workers))
+        try:
+            fut_map = {ex.submit(handle, i, r): (i, r) for i, r in enumerate(routes)}
+
+            def collect_done(done_futs):
+                for f in done_futs:
+                    idx, route = fut_map[f]
+                    try:
+                        res = f.result()
+                    except futures.CancelledError:
+                        continue
+                    except Exception as e:  # noqa: BLE001
+                        results.append((idx, route, None, None, mask_text(e, key)[:200]))
+                        continue
+                    if res is not None:
+                        results.append(res)
+
+            pending = set(fut_map)
+            while pending:
+                wait_s = None
+                if deadline is not None:
+                    remaining = deadline - clock_fn()
+                    if remaining <= 0:
+                        stopped["deadline"] = True
+                        stop_event.set()
+                        done = {f for f in pending if f.done()}
+                        pending = pending - done
+                        collect_done(done)
+                        break
+                    wait_s = min(remaining, 1.0)
+                done, pending = futures.wait(pending, timeout=wait_s,
+                                             return_when=futures.FIRST_COMPLETED)
+                collect_done(done)
+                if past_deadline():
+                    stopped["deadline"] = True
+                    stop_event.set()
+                    done = {f for f in pending if f.done()}
+                    pending = pending - done
+                    collect_done(done)
+                    break
+        finally:
+            # 대기 중인 노선은 취소하고, 실행 중인 소수 스레드는 기다리지 않고 빠져나온다
+            ex.shutdown(wait=False, cancel_futures=True)
     else:
         for i, r in enumerate(routes):
+            if past_deadline():
+                stopped["deadline"] = True
+                stop_event.set()
+                break
             if not quota.can_call():
                 stopped["quota"] = True
                 break
@@ -353,6 +422,10 @@ def collect_routes(routes, key, quota, out_dir, now_kst, sleep_s=0.1,
                 if not whole_fail and not quota.can_call():
                     stopped["quota"] = True
                     break
+            if past_deadline():
+                stopped["deadline"] = True
+                stop_event.set()
+                break
 
     results.sort(key=lambda x: x[0])
     for idx, route, pts, st, err in results:
@@ -364,6 +437,7 @@ def collect_routes(routes, key, quota, out_dir, now_kst, sleep_s=0.1,
         all_points.extend(pts)
         ok += 1
     failed = [failed_by_idx[k] for k in sorted(failed_by_idx)]
+    skipped = max(0, len(routes) - ok - len(failed))
 
     shard_rel = None
     total_lines = 0
@@ -386,8 +460,10 @@ def collect_routes(routes, key, quota, out_dir, now_kst, sleep_s=0.1,
         "stats": stats_sum,
         "quota": quota.snapshot(),
         "stoppedByQuota": stopped["quota"],
+        "stoppedDeadline": stopped["deadline"],
+        "routesSkipped": skipped,
         "shard": shard_rel,
-        "durationS": round(time.time() - started, 1),
+        "durationS": round(clock_fn() - started, 1),
     }
     return summary
 
@@ -412,6 +488,8 @@ def main(argv=None):
     ap.add_argument("--cap", type=int, default=DEFAULT_CAP, help="하루 호출 상한 (기본 9500)")
     ap.add_argument("--sleep", type=float, default=0.05, help="호출 사이 대기초 (기본 0.05)")
     ap.add_argument("--workers", type=int, default=4, help="병렬 호출 스레드 수 (기본 4, 1=순차)")
+    ap.add_argument("--max-elapsed", type=float, default=DEFAULT_MAX_ELAPSED_S,
+                    help="소프트 마감 초 (기본 1140 = 19분, 0=끄기)")
     ap.add_argument("--out-dir", default=None, help="샤드 출력 폴더 (기본 <root>/data/raw)")
     ap.add_argument("--state-dir", default=None, help="상태 폴더 (기본 <root>/state)")
     ap.add_argument("--key-env", default="BUSAN_BIMS_SERVICE_KEY", help="서비스 키 환경변수 이름")
@@ -456,14 +534,16 @@ def main(argv=None):
             "at": now_kst.strftime("%Y-%m-%d %H:%M:%S KST"), "routesRequested": len(picked),
             "routesOk": 0, "routesFailed": 0, "failed": [], "points": 0, "shardLines": 0,
             "stats": {"items": 0, "withPos": 0, "invalidCoord": 0, "missingCarno": 0, "duplicates": 0},
-            "quota": quota.snapshot(), "stoppedByQuota": True, "shard": None, "durationS": 0.0,
+            "quota": quota.snapshot(), "stoppedByQuota": True, "stoppedDeadline": False,
+            "routesSkipped": len(picked), "shard": None, "durationS": 0.0,
         }
         write_last_run(state_dir, summary)
         return 0
 
     log(f"수집 시작 — 노선 {len(picked)}개, 오늘 사용 {quota.used}/{quota.limit}, 병렬 {args.workers}", key)
     summary = collect_routes(picked, key, quota, out_dir, now_kst, sleep_s=args.sleep,
-                             workers=args.workers)
+                             workers=args.workers,
+                             max_elapsed_s=args.max_elapsed or None)
     write_last_run(state_dir, summary)
 
     q = summary["quota"]
@@ -472,7 +552,9 @@ def main(argv=None):
         f"(좌표무효 {summary['stats']['invalidCoord']}, 중복제거 {summary['stats']['duplicates']}),"
         f" 호출 {q['used']}/{q['limit']} (남은 {q['remaining']}), {summary['durationS']}초", key)
     if summary["stoppedByQuota"]:
-        log(f"한도 상한 도달로 중단 — 남은 노선 {summary['routesRequested'] - summary['routesOk'] - summary['routesFailed']}개는 다음 실행에서", key)
+        log(f"한도 상한 도달로 중단 — 남은 노선 {summary['routesSkipped']}개는 다음 실행에서", key)
+    if summary["stoppedDeadline"]:
+        log(f"소프트 마감 도달로 중단 — stopped_deadline: true, 미수집 노선 {summary['routesSkipped']}개는 다음 실행에서", key)
     for f in summary["failed"][:5]:
         log(f"  실패 노선 {f['number']}({f['id']}): {f['error']}", key)
     if summary["shard"]:

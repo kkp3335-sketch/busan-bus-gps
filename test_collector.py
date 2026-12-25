@@ -329,6 +329,113 @@ class CollectLoopTest(unittest.TestCase):
         self.assertEqual(unknown2, ["없는번호"])
 
 
+# --------------------------------------------------------------------------- 타임아웃·소프트 마감
+class FetchDefaultsTest(unittest.TestCase):
+    def test_fetch_defaults_are_short(self):
+        import inspect
+        sig = inspect.signature(C.fetch_route_xml)
+        self.assertEqual(sig.parameters["timeout"].default, 12)
+        self.assertEqual(sig.parameters["retries"].default, 1)
+        self.assertEqual(sig.parameters["backoff"].default, 1.0)
+        self.assertEqual(C.DEFAULT_MAX_ELAPSED_S, 1140)
+
+    def test_default_retries_at_most_two_attempts_with_timeout_12(self):
+        calls = {"n": 0, "timeout": None}
+
+        def fake_urlopen(req, timeout=30):
+            calls["n"] += 1
+            calls["timeout"] = timeout
+            raise urllib.error.URLError("<urlopen error timed out>")
+
+        with self.assertRaises(C.ApiError):
+            C.fetch_route_xml("k", ROUTE_ID_10, lambda: True,
+                              sleep_fn=lambda s: None, urlopen_fn=fake_urlopen)
+        self.assertEqual(calls["n"], 2)        # 1회 + 재시도 1회
+        self.assertEqual(calls["timeout"], 12)
+
+
+class DeadlineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="deadline-test-")
+        self.out = os.path.join(self.tmp, "data", "raw")
+        self.state = os.path.join(self.tmp, "state")
+        self.now = datetime(2026, 12, 24, 6, 0, 5, tzinfo=KST)
+        self.routes = [{"id": f"R{i}", "number": str(i), "type": "일반"} for i in range(1, 8)]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _read_shard(self):
+        shard = os.path.join(self.out, "2026-12-24", "0600.jsonl.gz")
+        with gzip.open(shard, "rt", encoding="utf-8") as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_deadline_sequential_saves_collected_and_skips_rest(self):
+        clock = {"t": 1000.0}
+
+        def fetch(key, rid, reserve):
+            if not reserve():
+                raise C.QuotaExceeded()
+            clock["t"] += 4.0
+            return xml_root([dict(VALID_ITEM, carno=f"CAR-{rid}", lineno=rid)])
+
+        q = C.Quota(self.state, limit=100, today="2026-12-24")
+        s = C.collect_routes(self.routes, "k", q, self.out, self.now, sleep_s=0,
+                             fetch_fn=fetch, log_fn=lambda m: None,
+                             max_elapsed_s=10, clock_fn=lambda: clock["t"])
+        self.assertTrue(s["stoppedDeadline"])
+        self.assertFalse(s["stoppedByQuota"])
+        self.assertEqual(s["routesOk"], 3)
+        self.assertEqual(s["routesSkipped"], 4)
+        self.assertEqual(s["points"], 3)
+        self.assertIsNotNone(s["shard"])
+        lines = self._read_shard()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual({p["r"] for p in lines}, {"R1", "R2", "R3"})
+
+    def test_deadline_parallel_saves_finished_and_cancels_pending(self):
+        import threading
+        clock = {"t": 2000.0}
+        release = threading.Event()
+
+        def fetch(key, rid, reserve):
+            if not reserve():
+                raise C.QuotaExceeded()
+            if rid == "R1":
+                clock["t"] += 60.0   # 마감(30초)을 넘김
+                return xml_root([dict(VALID_ITEM, carno="CAR-R1", lineno=rid)])
+            release.wait(3)          # 실행 중 스레드처럼 붙잡아 둠
+            return xml_root([dict(VALID_ITEM, carno=f"CAR-{rid}", lineno=rid)])
+
+        q = C.Quota(self.state, limit=100, today="2026-12-24")
+        try:
+            s = C.collect_routes(self.routes, "k", q, self.out, self.now, sleep_s=0,
+                                 fetch_fn=fetch, log_fn=lambda m: None, workers=2,
+                                 max_elapsed_s=30, clock_fn=lambda: clock["t"])
+        finally:
+            release.set()
+        self.assertTrue(s["stoppedDeadline"])
+        self.assertFalse(s["stoppedByQuota"])
+        self.assertEqual(s["routesOk"], 1)
+        self.assertEqual(s["points"], 1)
+        self.assertEqual(s["routesSkipped"], 6)
+        self.assertIsNotNone(s["shard"])
+        self.assertEqual([p["r"] for p in self._read_shard()], ["R1"])
+
+    def test_deadline_zero_means_disabled(self):
+        def fetch(key, rid, reserve):
+            if not reserve():
+                raise C.QuotaExceeded()
+            return xml_root([dict(VALID_ITEM, carno=f"CAR-{rid}", lineno=rid)])
+
+        q = C.Quota(self.state, limit=100, today="2026-12-24")
+        s = C.collect_routes(self.routes, "k", q, self.out, self.now, sleep_s=0,
+                             fetch_fn=fetch, log_fn=lambda m: None, max_elapsed_s=None)
+        self.assertFalse(s["stoppedDeadline"])
+        self.assertEqual(s["routesOk"], 7)
+        self.assertEqual(s["routesSkipped"], 0)
+
+
 # --------------------------------------------------------------------------- 궤적·커버리지 빌드
 def _straight_ref():
     """합성 노선 R1: 상행(path 35.000→35.009, 129.000) / 하행(path 35.009→35.000, 129.001)."""
