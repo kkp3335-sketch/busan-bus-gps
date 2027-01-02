@@ -1,0 +1,1 @@
+{"schema":1,"id":"5200183F00","number":"183(심야)","type":"심야","binM":100,"updatedAt":"2027-01-02 20:16:41 KST","points":1,"vehicles":["70자3008"],"directions":[{"id":"5200183F00-up","kind":"정방향(상행)","length":24769,"cells":[[35.2427,129.21708,2467,1]]},{"id":"5200183F00-down","kind":"반대방향(하행)","length":24654,"cells":[]}]}
